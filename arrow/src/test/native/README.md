@@ -19,9 +19,10 @@
 
 ## C 测试（无需 libarrow）
 
-将 Arrow C Data Interface 结构体内嵌在代码中，验证指针和结构体字段。
-
 ```bash
+# 先设置 JAVA_HOME（若未设置）
+export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+
 gcc -o test_bridge_c test_bridge_minimal.c \
     -I${JAVA_HOME}/include -I${JAVA_HOME}/include/linux \
     -L${JAVA_HOME}/lib/server -ljvm \
@@ -30,9 +31,10 @@ gcc -o test_bridge_c test_bridge_minimal.c \
 
 ## C++ 测试（需要 libarrow）
 
-完整链路：`arrow::ImportType()` / `arrow::ImportArray()` 还原为 `arrow::RecordBatch`。
-
 ```bash
+# 先设置 JAVA_HOME（若未设置）
+export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+
 g++ -std=c++20 -o test_bridge_cpp test_bridge_minimal.cpp \
     -I${JAVA_HOME}/include -I${JAVA_HOME}/include/linux \
     -L${JAVA_HOME}/lib/server -ljvm \
