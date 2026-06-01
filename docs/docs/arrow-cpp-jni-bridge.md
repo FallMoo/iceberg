@@ -1119,3 +1119,124 @@ BUILD SUCCESSFUL in 26s
 | `Data.importVector` 参数数量不对 | Arrow 15.0.2 的 API 签名是 4 参数 | 第 4 参数传 `null` (CDataDictionaryProvider) |
 | `HadoopTables.create()` 签名不匹配 | 缺少 PartitionSpec 和 SortOrder | 补 `PartitionSpec.unpartitioned()` 和 `SortOrder.unsorted()` |
 | Bridge 关闭时报内存泄漏 | Bridge 私自创建 RootAllocator 并关闭 | 改用 `ArrowAllocation.rootAllocator()` 共享单例，不关闭 |
+| `NativeIcebergReader` 编译报缺少 hadoop-common | `HadoopTables` 需要 `Configurable` 接口 | 添加 `compileOnly(libs.hadoop3.common)` |
+| JNI 启动 JVM 后 Arrow 报 MemoryUtil 错误 | Java 17+ 模块系统限制 DirectByteBuffer 访问 | JVM 参数加 `--add-opens=java.base/java.nio=ALL-UNNAMED` |
+| `buildIcebergCatalog` 默认用 HiveCatalog | 未在 catalogProps 中指定 `type` | 直接使用 `HadoopTables.load()` 绕过 CatalogUtil |
+
+---
+
+## 第二步验证结果（实际执行）
+
+**日期**：2026-06-01
+**分支**：feature/arrow-c-data-bridge
+
+### 代码变更清单（第二步新增）
+
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `arrow/src/main/java/.../bridge/NativeIcebergReader.java` | 新建 | JNI 入口类, C 侧通过 JNI 调用 |
+| `build.gradle` (iceberg-arrow) | 新增 1 行 | 添加 `compileOnly(libs.hadoop3.common)` |
+| `arrow/src/test/native/test_bridge_minimal.c` | 新建 | C 端到端测试程序 |
+| `arrow/src/test/native/org_apache_iceberg_arrow_bridge_NativeIcebergReader.h` | 新建 | JNI 头文件 |
+| `arrow/src/test/native/SetupTestTable.java` | 新建 | 测试表创建辅助 |
+| `arrow/src/test/native/README.md` | 新建 | 编译运行说明 |
+
+### 测试执行
+
+```bash
+# 1. 编译 C 测试
+gcc -o test_bridge_minimal test_bridge_minimal.c \
+    -I${JAVA_HOME}/include -I${JAVA_HOME}/include/linux \
+    -L${JAVA_HOME}/lib/server -ljvm \
+    -Wl,-rpath,${JAVA_HOME}/lib/server
+
+# 2. 创建测试表
+java -cp <full-classpath> SetupTestTable /tmp/iceberg-e2e-warehouse
+
+# 3. 运行 C 测试
+./test_bridge_minimal <classpath> '{"catalogProps":{"warehouse":"/tmp/iceberg-e2e-warehouse"},"tableId":"default/test_table"}'
+```
+
+### 测试结果
+
+```
+========================================
+Iceberg Arrow C Data Interface 端到端测试
+========================================
+
+--- Step 1: 启动 JVM ---
+PASS: JVM created
+
+--- Step 2: 创建 NativeIcebergReader ---
+PASS: NativeIcebergReader instance created
+
+--- Step 3: 打开 Iceberg 表 ---
+PASS: openTable (rc=0)
+
+--- Step 4: 读取数据 ---
+PASS: readNextBatch -> 3 rows
+
+--- Step 5: 验证 Arrow C Data Interface 结构体 ---
+   列数: 2
+
+   --- 列 [0] ---
+   ArrowArray*:  0x0000766efe97c010 (valid: yes)
+   ArrowSchema*: 0x0000766efe97c090 (valid: yes)
+   ArrowArray.length:      3
+   ArrowArray.null_count:  0
+   ArrowArray.n_buffers:   2
+   ArrowArray.n_children:  0
+   ArrowSchema.format:     int32 (i)
+   ArrowSchema.name:       id
+   -> 结构体验证通过 ✓
+
+   --- 列 [1] ---
+   ArrowArray*:  0x0000766efe97c110 (valid: yes)
+   ArrowSchema*: 0x0000766efe97c190 (valid: yes)
+   ArrowArray.length:      3
+   ArrowArray.null_count:  0
+   ArrowArray.n_buffers:   3
+   ArrowArray.n_children:  0
+   ArrowSchema.format:     utf8 (u)
+   ArrowSchema.name:       name
+   -> 结构体验证通过 ✓
+
+--- Step 6: 释放资源 ---
+PASS: releaseBatch
+PASS: close
+PASS: JVM destroyed
+
+========================================
+ALL TESTS PASSED
+========================================
+```
+
+### 验证链路总结
+
+```
+C 进程                              JVM 进程
+══════                              ═══════
+JNI_CreateJavaVM() ───────────────────→ 启动 JVM
+FindClass(NativeIcebergReader) ────────→ 加载类
+NewObject() ────────────────────────────→ 创建实例
+CallIntMethod(openTable) ──────────────→ HadoopTables.load() → IcebergArrowBridge
+CallIntMethod(readNextBatch) ──────────→ ArrowReader → Data.exportVector()
+                                           ↓
+   ← 返回 long[] (ArrowArray* / ArrowSchema* 指针) ←
+强转为 struct ArrowArray* / ArrowSchema*
+   ├─ length=3, null_count=0 ✓
+   ├─ format="i" (int32)    ✓  ← 列 [0] id
+   ├─ format="u" (utf8)     ✓  ← 列 [1] name
+   └─ n_buffers 有效        ✓
+CallVoidMethod(releaseBatch) ──────────→ 释放 ArrowArray/ArrowSchema
+CallVoidMethod(close) ─────────────────→ 关闭读取器
+DestroyJavaVM() ───────────────────────→ 关闭 JVM
+
+ALL TESTS PASSED
+```
+
+### 关键注意
+
+1. **当前 C 测试不依赖 libarrow.so** — Arrow C Data Interface 的结构体定义内嵌在 C 代码中。已验证指针和结构体字段完全正确，但要使用 `arrow::ImportArray()` 等 C++ API 仍需安装 Arrow C++
+2. **JVM 启动参数** — Java 17+ 必须添加 `--add-opens=java.base/java.nio=ALL-UNNAMED` 等参数，否则 Arrow 的 MemoryUtil 初始化失败
+3. **HadoopTables vs Catalog** — 使用 `HadoopTables.load(tablePath)` 直接加载表，避免 `CatalogUtil.buildIcebergCatalog` 的复杂配置
