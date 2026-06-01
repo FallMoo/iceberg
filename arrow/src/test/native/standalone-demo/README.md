@@ -65,9 +65,20 @@ cmake .. && make
 
 ### S3 表（AWS）
 
+> fat jar 是基座，**本地 / HDFS 开箱即用**。S3 需要在 classpath 上加额外 jar。
+
+| 模式 | classpath |
+|------|-----------|
+| 本地 / HDFS | `fat.jar` |
+| S3 (S3A 路径) | `fat.jar:hadoop-aws-3.4.3.jar:aws-java-sdk-bundle-1.12.780.jar` |
+| S3 (REST Catalog) | `fat.jar:iceberg-aws-1.12.0-SNAPSHOT.jar` |
+| S3 (Glue Catalog) | `fat.jar:iceberg-aws-1.12.0-SNAPSHOT.jar:bundle-2.30.28.jar` |
+
+classpath 用冒号分隔，传给 `iceberg_demo` 第一个参数：
+
 ```bash
 # Catalog 模式 (REST + S3, 推荐)
-./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+./iceberg_demo iceberg-arrow-*-native-bridge.jar:iceberg-aws-1.12.0-SNAPSHOT.jar \
     '{
       "catalogType":"rest",
       "catalogProps":{
@@ -79,8 +90,8 @@ cmake .. && make
       "tableId":"db.table"
     }'
 
-# 直接路径模式 (S3A, 需要 hadoop-aws jar)
-./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+# 直接路径模式 (S3A)
+./iceberg_demo iceberg-arrow-*-native-bridge.jar:hadoop-aws-3.4.3.jar:aws-java-sdk-bundle-1.12.780.jar \
     '{
       "catalogProps":{
         "warehouse":"s3a://my-bucket/warehouse",
@@ -95,7 +106,7 @@ cmake .. && make
 ### MinIO（S3 兼容）
 
 ```bash
-./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+./iceberg_demo iceberg-arrow-*-native-bridge.jar:hadoop-aws-3.4.3.jar:aws-java-sdk-bundle-1.12.780.jar \
     '{
       "catalogProps":{
         "warehouse":"s3a://iceberg/warehouse",
@@ -108,9 +119,11 @@ cmake .. && make
     }'
 ```
 
-### Glacier / 阿里云 OSS 等
+### Glacier / 阿里云 OSS / GCS 等
 
-在 `catalogProps` 中添加对应 Hadoop FileSystem 配置 (`fs.*` 前缀) 即可。配置会自动注入 `HadoopTables` 的 `Configuration` 对象。
+- 在 classpath 上加对应的 Hadoop FileSystem 实现 jar
+- 在 `catalogProps` 中添加 `fs.*` 配置（注入 Hadoop Configuration）
+- 或用 Catalog 模式，由 Catalog 服务端统一管理存储
 
 ## 预期输出
 
