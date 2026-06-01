@@ -49,15 +49,68 @@ cmake .. && make
 
 ## 运行
 
+参数: `<fat-jar-path> <config-json>`
+
+### 本地 / HDFS 表
+
 ```bash
-./iceberg_demo \
-    iceberg-arrow-1.12.0-SNAPSHOT-native-bridge.jar \
-    '{"catalogProps":{"warehouse":"/tmp/iceberg-e2e-warehouse"},"tableId":"default/test_table"}'
+# 直接路径模式
+./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+    '{"catalogProps":{"warehouse":"/data/iceberg"},"tableId":"db/table"}'
+
+# Catalog 模式 (HadoopCatalog)
+./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+    '{"catalogType":"hadoop","catalogProps":{"type":"hadoop","warehouse":"/data/iceberg"},"tableId":"db.table"}'
 ```
 
-参数说明:
-- `argv[1]`: fat jar 路径
-- `argv[2]`: JSON 配置 (warehouse + tableId)
+### S3 表（AWS）
+
+```bash
+# Catalog 模式 (REST + S3, 推荐)
+./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+    '{
+      "catalogType":"rest",
+      "catalogProps":{
+        "type":"rest",
+        "uri":"https://catalog.mycompany.com/v1",
+        "warehouse":"s3://my-bucket/warehouse",
+        "io-impl":"org.apache.iceberg.aws.s3.S3FileIO"
+      },
+      "tableId":"db.table"
+    }'
+
+# 直接路径模式 (S3A, 需要 hadoop-aws jar)
+./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+    '{
+      "catalogProps":{
+        "warehouse":"s3a://my-bucket/warehouse",
+        "fs.s3a.access.key":"AKIAIOSFODNN7EXAMPLE",
+        "fs.s3a.secret.key":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "fs.s3a.endpoint":"https://s3.amazonaws.com"
+      },
+      "tableId":"db/table"
+    }'
+```
+
+### MinIO（S3 兼容）
+
+```bash
+./iceberg_demo iceberg-arrow-*-native-bridge.jar \
+    '{
+      "catalogProps":{
+        "warehouse":"s3a://iceberg/warehouse",
+        "fs.s3a.access.key":"minioadmin",
+        "fs.s3a.secret.key":"minioadmin",
+        "fs.s3a.endpoint":"http://localhost:9000",
+        "fs.s3a.path.style.access":"true"
+      },
+      "tableId":"db/table"
+    }'
+```
+
+### Glacier / 阿里云 OSS 等
+
+在 `catalogProps` 中添加对应 Hadoop FileSystem 配置 (`fs.*` 前缀) 即可。配置会自动注入 `HadoopTables` 的 `Configuration` 对象。
 
 ## 预期输出
 
