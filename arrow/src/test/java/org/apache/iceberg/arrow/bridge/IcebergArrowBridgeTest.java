@@ -223,25 +223,21 @@ public class IcebergArrowBridgeTest {
   }
 
   /**
-   * 测试 3 — 删除数据后的读取行为.
+   * 测试 3 — 删除数据后的读取行为 (MOR / Merge-on-Read 模式).
    *
-   * <p>Iceberg 的删除不是真正删除底层 Parquet 文件, 而是通过 delete file (删除文件) 标记哪些行被删除.
-   * 删除文件分为两种:
+   * <p>Iceberg 的删除有两种模式:
    *
    * <ul>
-   *   <li>Position delete: 标记某个数据文件的特定行号被删除
-   *   <li>Equality delete: 标记满足某个条件 (如 id=2) 的行被删除
+   *   <li><b>COW (Copy-on-Write)</b>: 通过 {@code table.newDelete().deleteFromRowFilter()} 触发.
+   *       重写数据文件, 物理删除行. 删除后没有 delete file. 向量化 Arrow 路径完全正常.
+   *   <li><b>MOR (Merge-on-Read)</b>: 通过 {@code table.newRowDelta().addDeletes()} 添加 delete file.
+   *       原数据文件不动, 只写一个 delete file 标记哪些行被删. 读取时需要 apply delete file.
    * </ul>
    *
-   * <p>向量化读取路径 ({@link VectorizedTableScanIterable}) 不支持 delete file.
-   * 当表存在 delete file 时会直接抛出 {@link UnsupportedOperationException}.
+   * <p>本测试验证 MOR 模式: 添加 delete file 后, 向量化路径 ({@link VectorizedTableScanIterable})
+   * 会抛出 {@link UnsupportedOperationException}, 因为该路径不支持 apply delete file.
    *
-   * <p>本测试验证:
-   *
-   * <ol>
-   *   <li>删除操作产生 delete file 后, 向量化读取是否正确报错
-   *   <li>使用非向量化读取 (行式读取) 作为回退方案, 能正确读取删除后的数据
-   * </ol>
+   * <p>而 COW 模式不受影响 — 因为 COW 没有 delete file, 向量化路径可以正常工作.
    */
   @Test
   public void testDeleteFileBehavior() throws Exception {
@@ -301,15 +297,16 @@ public class IcebergArrowBridgeTest {
     System.out.println("[测试] testDeleteFileBehavior 通过 ✓");
     System.out.println();
     System.out.println("[测试] ====== 结论 ======");
-    System.out.println("[测试] 1. Iceberg 的删除不是物理删除, 而是生成 delete file 标记删除");
-    System.out.println("[测试] 2. 原始数据文件完好无损, 读取时 Iceberg 自动过滤被删除的行");
-    System.out.println("[测试] 3. IcebergArrowBridge 走的是向量化 Arrow 快速路径, 不支持 delete file");
-    System.out.println("[测试]    -> 这不是 Iceberg 的限制, 只是这一条特定读取路径的限制");
-    System.out.println("[测试] 4. 对于有 delete file 的表, 有两种选择:");
-    System.out.println("[测试]    a. 回退到 Iceberg 标准行式读取 (Spark/Flink/行式 Parquet reader)");
-    System.out.println("[测试]       会自动应用 delete file, 返回删除后的正确结果");
-    System.out.println("[测试]    b. 先做 Compaction, 将 delete file 合并到数据文件中");
-    System.out.println("[测试]       合并后 delete file 被清理, 向量化路径又可以正常使用了");
+    System.out.println("[测试] Iceberg 有两种删除模式:");
+    System.out.println("[测试]   COW (Copy-on-Write):  重写数据文件, 物理删除. 无 delete file.");
+    System.out.println("[测试]        -> 向量化 Arrow 路径完全正常 ✓");
+    System.out.println("[测试]   MOR (Merge-on-Read): 写 delete file 标记删除. 原文件不动.");
+    System.out.println("[测试]        -> 向量化 Arrow 路径不支持, 必须用行式读取或先 Compaction");
+    System.out.println("[测试] 本测试使用的是 MOR 模式 (RowDelta).");
+    System.out.println("[测试] 对于 MOR 表, 有三种选择:");
+    System.out.println("[测试]   a. 回退到 Iceberg 标准行式读取 (Spark/Flink)");
+    System.out.println("[测试]   b. 先做 Compaction, 将 delete file 合并到数据文件");
+    System.out.println("[测试]   c. 改用 COW 模式删除 (deleteFromRowFilter)");
   }
 
   /** 用 HadoopTables 创建临时 Iceberg 表 (Parquet 格式, 无分区) */
