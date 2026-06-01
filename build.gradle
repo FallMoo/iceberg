@@ -976,6 +976,8 @@ project(':iceberg-arrow') {
     // hadoop dependencies needed by NativeIcebergReader & Parquet reader
     implementation(libs.hadoop3.common)
     implementation(libs.hadoop3.mapreduce.client.core)
+    // S3/MinIO support via hadoop-aws (brings AWS SDK v2 transitively)
+    implementation("org.apache.hadoop:hadoop-aws:3.4.3")
     implementation(libs.arrow.vector) {
       exclude group: 'io.netty', module: 'netty-buffer'
       exclude group: 'io.netty', module: 'netty-common'
