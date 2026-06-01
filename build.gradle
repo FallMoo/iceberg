@@ -961,6 +961,8 @@ project(':iceberg-parquet') {
 }
 
 project(':iceberg-arrow') {
+  apply plugin: 'com.gradleup.shadow'
+
   test {
     useJUnitPlatform()
   }
@@ -971,8 +973,9 @@ project(':iceberg-arrow') {
     implementation project(':iceberg-parquet')
 
     implementation(libs.arrow.c.data)
-    // hadoop-common needed by NativeIcebergReader for HadoopTables
-    compileOnly(libs.hadoop3.common)
+    // hadoop dependencies needed by NativeIcebergReader & Parquet reader
+    implementation(libs.hadoop3.common)
+    implementation(libs.hadoop3.mapreduce.client.core)
     implementation(libs.arrow.vector) {
       exclude group: 'io.netty', module: 'netty-buffer'
       exclude group: 'io.netty', module: 'netty-common'
@@ -1001,6 +1004,19 @@ project(':iceberg-arrow') {
     testImplementation libs.hadoop3.common
     testImplementation libs.hadoop3.mapreduce.client.core
   }
+
+  // 构建 fat jar 供外部 C/C++ 项目使用 (保留原始 jar 不被替换)
+  shadowJar {
+    archiveClassifier.set('native-bridge')
+    mergeServiceFiles()
+    zip64 true
+    // 排除 Spark/Flink 专用依赖, 减小体积
+    dependencies {
+      exclude(dependency('org.apache.spark:.*'))
+      exclude(dependency('org.apache.flink:.*'))
+    }
+  }
+  tasks.named('assemble') { dependsOn shadowJar }
 }
 
 project(':iceberg-nessie') {

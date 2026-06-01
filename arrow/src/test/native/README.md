@@ -4,10 +4,10 @@
 
 ```bash
 # 在 iceberg 仓库根目录执行
-export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
 
-# 1. 编译 Java 侧
-./gradlew :iceberg-arrow:compileJava
+# 1. 编译 fat jar（打包所有依赖，只需运行一次）
+export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+./gradlew :iceberg-arrow:shadowJar
 
 # 2. 编译 C++ 测试
 cd arrow/src/test/native
@@ -18,24 +18,13 @@ g++ -std=c++20 -o test_bridge_cpp test_bridge_minimal.cpp \
     -Wl,-rpath,${JAVA_HOME}/lib/server
 cd -
 
-# 3. 获取 classpath 并创建测试表
-cat > /tmp/cp_init.gradle << 'EOF'
-allprojects {
-    afterEvaluate {
-        if (name == 'iceberg-arrow') {
-            task printClasspath {
-                doLast { println sourceSets.test.runtimeClasspath.asPath }
-            }
-        }
-    }
-}
-EOF
-CP=$(./gradlew -q -I /tmp/cp_init.gradle :iceberg-arrow:printClasspath --no-daemon 2>/dev/null)
-java -cp "arrow/build/classes/java/main:$CP" arrow/src/test/native/SetupTestTable.java /tmp/iceberg-e2e-warehouse
+# 3. 创建测试表
+JAR=arrow/build/libs/iceberg-arrow-*-native-bridge.jar
+java -cp $JAR SetupTestTable /tmp/iceberg-e2e-warehouse
 
 # 4. 运行 C++ 测试
 ./arrow/src/test/native/test_bridge_cpp \
-    "arrow/build/classes/java/main:$CP" \
+    $JAR \
     '{"catalogProps":{"warehouse":"/tmp/iceberg-e2e-warehouse"},"tableId":"default/test_table"}'
 ```
 
@@ -43,8 +32,7 @@ java -cp "arrow/build/classes/java/main:$CP" arrow/src/test/native/SetupTestTabl
 
 ```bash
 export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
-
-./gradlew :iceberg-arrow:compileJava
+./gradlew :iceberg-arrow:shadowJar
 
 cd arrow/src/test/native
 gcc -o test_bridge_c test_bridge_minimal.c \
@@ -53,24 +41,26 @@ gcc -o test_bridge_c test_bridge_minimal.c \
     -Wl,-rpath,${JAVA_HOME}/lib/server
 cd -
 
-cat > /tmp/cp_init.gradle << 'EOF'
-allprojects {
-    afterEvaluate {
-        if (name == 'iceberg-arrow') {
-            task printClasspath {
-                doLast { println sourceSets.test.runtimeClasspath.asPath }
-            }
-        }
-    }
-}
-EOF
-CP=$(./gradlew -q -I /tmp/cp_init.gradle :iceberg-arrow:printClasspath --no-daemon 2>/dev/null)
-
-java -cp "arrow/build/classes/java/main:$CP" arrow/src/test/native/SetupTestTable.java /tmp/iceberg-e2e-warehouse
+JAR=arrow/build/libs/iceberg-arrow-*-native-bridge.jar
+java -cp $JAR SetupTestTable /tmp/iceberg-e2e-warehouse
 
 ./arrow/src/test/native/test_bridge_c \
-    "arrow/build/classes/java/main:$CP" \
+    $JAR \
     '{"catalogProps":{"warehouse":"/tmp/iceberg-e2e-warehouse"},"tableId":"default/test_table"}'
+```
+
+## 外部项目使用 fat jar
+
+fat jar 位于 `arrow/build/libs/iceberg-arrow-<version>-native-bridge.jar`（~120MB），包含全部运行时依赖。外部 C/C++ 项目用它作为 JVM classpath 即可：
+
+```bash
+g++ -std=c++20 my_app.cpp \
+    -I${JAVA_HOME}/include -I${JAVA_HOME}/include/linux \
+    -L${JAVA_HOME}/lib/server -ljvm -larrow \
+    -Wl,-rpath,${JAVA_HOME}/lib/server
+
+./my_app iceberg-arrow-1.12.0-SNAPSHOT-native-bridge.jar \
+    '{"catalogProps":{"warehouse":"/data/iceberg"},"tableId":"db.table"}'
 ```
 
 ## 预期输出
@@ -104,7 +94,7 @@ ALL TESTS PASSED
 |------|----------|
 | JDK 17+ | `sudo apt install openjdk-17-jdk` |
 | gcc/g++ | `sudo apt install build-essential` |
-| libarrow (C++ 版本需要) | `sudo apt install libarrow-dev` |
+| libarrow（C++ 版本） | `sudo apt install libarrow-dev` |
 | pkg-config | `sudo apt install pkg-config` |
 
 ## 文件说明
@@ -118,10 +108,10 @@ ALL TESTS PASSED
 
 ## JVM 参数说明
 
-测试程序启动 JVM 时已自动设置以下参数：
+测试程序启动 JVM 时已自动设置：
 
 ```
---add-opens=java.base/java.nio=ALL-UNNAMED     # Arrow MemoryUtil 所需
---add-opens=java.base/sun.nio.ch=ALL-UNNAMED   # Netty 所需
---add-opens=java.base/java.lang=ALL-UNNAMED    # 反射访问所需
+--add-opens=java.base/java.nio=ALL-UNNAMED     # Arrow MemoryUtil
+--add-opens=java.base/sun.nio.ch=ALL-UNNAMED   # Netty
+--add-opens=java.base/java.lang=ALL-UNNAMED    # 反射
 ```
