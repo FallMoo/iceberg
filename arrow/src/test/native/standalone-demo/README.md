@@ -67,12 +67,14 @@ cmake .. && make
 
 > fat jar 是基座，**本地 / HDFS 开箱即用（已测试通过）**。S3 验证结果：S3A 连接 MinIO 成功，`NoSuchTableException`（表路径不存在），代码链路全通。classpath 需加 `hadoop-aws` + AWS SDK v2 jar。
 
-| 模式 | classpath |
-|------|-----------|
-| 本地 / HDFS | `fat.jar` |
-| S3 (S3A 路径) | `fat.jar:hadoop-aws-3.4.3.jar:aws-java-sdk-bundle-1.12.780.jar` |
-| S3 (REST Catalog) | `fat.jar:iceberg-aws-1.12.0-SNAPSHOT.jar` |
-| S3 (Glue Catalog) | `fat.jar:iceberg-aws-1.12.0-SNAPSHOT.jar:bundle-2.30.28.jar` |
+| 模式 | 需要的 jar | 获取方式 |
+|------|-----------|----------|
+| 本地 / HDFS | `fat.jar` | `./gradlew :iceberg-arrow:shadowJar` |
+| S3 / MinIO (S3A 路径) | fat.jar + `hadoop-aws-3.4.3.jar` + AWS SDK v2 (`software.amazon.awssdk:bundle:2.35.4`) | 用 gradle 解析: `implementation("org.apache.hadoop:hadoop-aws:3.4.3")` |
+| S3 (REST Catalog) | fat.jar + `iceberg-aws-1.12.0-SNAPSHOT.jar` | `./gradlew :iceberg-aws:jar` |
+| S3 (Glue Catalog) | fat.jar + iceberg-aws + glue 依赖 | 同上 + `software.amazon.awssdk:glue` |
+
+> 注意：Hadoop 3.4.3 的 `hadoop-aws` 使用 AWS SDK **v2**（`software.amazon.awssdk`），不是 v1（`com.amazonaws`）。直接用 gradle 管理依赖最省事。最简单的方式是临时加 `hadoop-aws` 到 `build.gradle`，重新 `shadowJar`，一次性打进 fat jar。
 
 classpath 用冒号分隔，传给 `iceberg_demo` 第一个参数：
 
@@ -90,13 +92,17 @@ classpath 用冒号分隔，传给 `iceberg_demo` 第一个参数：
       "tableId":"db.table"
     }'
 
-# 直接路径模式 (S3A)
-./iceberg_demo iceberg-arrow-*-native-bridge.jar:hadoop-aws-3.4.3.jar:aws-java-sdk-bundle-1.12.780.jar \
+# 直接路径模式 (S3A / MinIO)
+# 获取 classpath: 用 gradle 一次性输出
+#   ./gradlew -q :iceberg-arrow:dependencies --configuration runtimeClasspath | grep hadoop-aws
+# 或用脚本收集全部依赖:
+CP="fat.jar:$(./gradlew -q -I /tmp/cp_init.gradle :iceberg-arrow:printClasspath 2>/dev/null | tr '\n' ':')"
+./iceberg_demo "$CP" \
     '{
       "catalogProps":{
-        "warehouse":"s3a://my-bucket/warehouse",
-        "fs.s3a.access.key":"AKIAIOSFODNN7EXAMPLE",
-        "fs.s3a.secret.key":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "warehouse":"s3a://bucket/warehouse",
+        "fs.s3a.access.key":"...",
+        "fs.s3a.secret.key":"...",
         "fs.s3a.endpoint":"https://s3.amazonaws.com"
       },
       "tableId":"db/table"
@@ -105,8 +111,10 @@ classpath 用冒号分隔，传给 `iceberg_demo` 第一个参数：
 
 ### MinIO（S3 兼容）
 
+CP 变量同上。`warehouse` 用 `s3a://`，`endpoint` 指向 MinIO：
+
 ```bash
-./iceberg_demo iceberg-arrow-*-native-bridge.jar:hadoop-aws-3.4.3.jar:aws-java-sdk-bundle-1.12.780.jar \
+./iceberg_demo "$CP" \
     '{
       "catalogProps":{
         "warehouse":"s3a://iceberg/warehouse",
@@ -161,4 +169,4 @@ while (env->CallIntMethod(reader, readNextBatch, array_ptrs, schema_ptrs) > 0) {
 }
 ```
 
-不需要 Maven、Gradle，不需要管理 Java 依赖，只需要一个 jar 文件。
+本地 / HDFS 只需要 fat jar。S3 等对象存储需要额外 connector jar，建议用 gradle 管理。
