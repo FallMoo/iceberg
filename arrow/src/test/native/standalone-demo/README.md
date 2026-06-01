@@ -10,18 +10,15 @@ sudo apt install openjdk-17-jdk build-essential libarrow-dev pkg-config
 
 ## 准备 fat jar
 
-在 iceberg 仓库中构建（只需一次）：
-
 ```bash
 cd <iceberg-root>
 ./gradlew :iceberg-arrow:shadowJar
-# 产物: arrow/build/libs/iceberg-arrow-*-native-bridge.jar
 ```
 
-把 jar 复制到本目录:
+产物位置（不需要复制到本目录，直接引用即可）：
 
-```bash
-cp arrow/build/libs/iceberg-arrow-*-native-bridge.jar standalone-demo/
+```
+arrow/build/libs/iceberg-arrow-1.12.0-SNAPSHOT-native-bridge.jar  (~120MB)
 ```
 
 ## 编译 & 运行（三选一）
