@@ -75,7 +75,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
  *   "tableId": "db/table"
  * }
  *
- * // 测试状态: 本地文件系统已通过, S3/MinIO 路径已实现待验证
+ * // 测试状态: 本地文件系统已通过; S3/MinIO S3A 连接已验证(MinIO), 表路径存在性问题待排查
  * }</pre>
  */
 public class NativeIcebergReader {

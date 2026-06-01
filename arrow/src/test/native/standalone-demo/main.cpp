@@ -89,9 +89,15 @@ int main(int argc, char** argv) {
       env->GetMethodID(cls, "openTable", "(Ljava/lang/String;)I"), jcfg);
   env->DeleteLocalRef(jcfg);
 
+  // JNI 异常检测必须在检查返回值之前, 因为异常时返回值不可靠
+  if (env->ExceptionCheck()) {
+    fprintf(stderr, "[demo] openTable 抛出 Java 异常:\n");
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+    return 1;
+  }
   if (rc != 0) {
-    fprintf(stderr, "[demo] 打开表失败\n");
-    if (env->ExceptionCheck()) env->ExceptionDescribe();
+    fprintf(stderr, "[demo] 打开表失败, rc=%d\n", rc);
     return 1;
   }
   printf("[demo] 表已打开\n");
@@ -109,6 +115,12 @@ int main(int argc, char** argv) {
     jlongArray schema_ptrs = env->NewLongArray(16);
 
     int num_rows = env->CallIntMethod(reader, read_m, array_ptrs, schema_ptrs);
+    if (env->ExceptionCheck()) {
+      fprintf(stderr, "[demo] readNextBatch 抛出 Java 异常:\n");
+      env->ExceptionDescribe();
+      env->ExceptionClear();
+      break;
+    }
     if (num_rows <= 0) break;
 
     jlong* array_vals  = env->GetLongArrayElements(array_ptrs, nullptr);

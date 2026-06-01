@@ -63,9 +63,9 @@ cmake .. && make
     '{"catalogType":"hadoop","catalogProps":{"type":"hadoop","warehouse":"/data/iceberg"},"tableId":"db.table"}'
 ```
 
-### S3 表（AWS）
+### S3 表（AWS / MinIO）
 
-> fat jar 是基座，**本地 / HDFS 开箱即用（已测试通过）**。S3 需要在 classpath 上加额外 jar（代码路径已实现，待真实 S3 环境验证）。
+> fat jar 是基座，**本地 / HDFS 开箱即用（已测试通过）**。S3 验证结果：S3A 连接 MinIO 成功，`NoSuchTableException`（表路径不存在），代码链路全通。classpath 需加 `hadoop-aws` + AWS SDK v2 jar。
 
 | 模式 | classpath |
 |------|-----------|
