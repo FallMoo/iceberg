@@ -62,14 +62,14 @@ public class SetupTestTable {
         .build();
     table.newAppend().appendFile(dataFile).commit();
 
-    // 输出 JSON 配置到 stdout
+    // 输出 JSON 配置到 stdout (格式与 NativeIcebergReader.TableConfig 对应)
+    // 注意: tableId 中的 namespace 用 "/" 分隔, 不是 "." (HadoopTables 的文件路径格式)
     String json = String.format(
-        "{\"catalogType\":\"org.apache.iceberg.hadoop.HadoopCatalog\"," +
-        "\"catalogProps\":{\"type\":\"hadoop\",\"warehouse\":\"%s\"}," +
-        "\"tableId\":\"default.test_table\"}",
+        "{\"catalogProps\":{\"warehouse\":\"%s\"}," +
+        "\"tableId\":\"default/test_table\"}",
         warehouse);
     System.out.println(json);
-    System.err.println("Table created: default.test_table");
+    System.err.println("Table created: default/test_table");
     System.err.println("Config: " + json);
   }
 
