@@ -235,6 +235,15 @@ int main(int argc, char** argv) {
   env->DeleteLocalRef(array_ptrs);
   env->DeleteLocalRef(schema_ptrs);
   env->DeleteLocalRef(reader);
+
+  // 必须在 DestroyJavaVM 之前清空 Arrow C++ 对象
+  // 因为 ImportArray 接管了 C 结构体, 其 release 回调需要 JVM 线程
+  arrays.clear();
+  fields.clear();
+  batch.reset();
+  col_id.reset();
+  col_name.reset();
+
   jvm->DestroyJavaVM();
   printf("PASS: JVM destroyed\n");
 
