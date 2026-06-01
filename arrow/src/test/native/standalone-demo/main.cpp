@@ -42,21 +42,38 @@ int main(int argc, char** argv) {
   char cp[4096];
   snprintf(cp, sizeof(cp), "-Djava.class.path=%s", jar_path);
 
-  JavaVMOption options[4];
+  JavaVMOption options[5];
   options[0].optionString = cp;
   options[1].optionString = (char*)"--add-opens=java.base/java.nio=ALL-UNNAMED";
   options[2].optionString = (char*)"--add-opens=java.base/sun.nio.ch=ALL-UNNAMED";
   options[3].optionString = (char*)"--add-opens=java.base/java.lang=ALL-UNNAMED";
+  // WSL 环境: G1 GC 可能与 Arrow 堆外内存操作冲突, 先用 SerialGC 规避
+  options[4].optionString = (char*)"-XX:+UseSerialGC";
 
   JavaVMInitArgs vm_args;
   vm_args.version = JNI_VERSION_10;
-  vm_args.nOptions = 4;
+  vm_args.nOptions = 5;
   vm_args.options = options;
   vm_args.ignoreUnrecognized = JNI_FALSE;
 
   JavaVM* jvm;
   JNIEnv* env;
   JNI_CreateJavaVM(&jvm, (void**)&env, &vm_args);
+
+  // 打印 JDK 版本
+  jclass sys_cls = env->FindClass("java/lang/System");
+  jmethodID getprop = env->GetStaticMethodID(sys_cls, "getProperty",
+      "(Ljava/lang/String;)Ljava/lang/String;");
+  auto print_prop = [&](const char* key) {
+    jstring v = (jstring)env->CallStaticObjectMethod(sys_cls, getprop,
+        env->NewStringUTF(key));
+    const char* s = env->GetStringUTFChars(v, nullptr);
+    printf("[demo] %s: %s\n", key, s);
+    env->ReleaseStringUTFChars(v, s);
+  };
+  print_prop("java.version");
+  print_prop("os.name");
+  print_prop("os.version");
   printf("[demo] JVM 已启动\n");
 
   // ============================================================
