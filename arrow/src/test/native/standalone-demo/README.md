@@ -65,7 +65,7 @@ cmake .. && make
 
 ### S3 表（AWS）
 
-> fat jar 是基座，**本地 / HDFS 开箱即用**。S3 需要在 classpath 上加额外 jar。
+> fat jar 是基座，**本地 / HDFS 开箱即用（已测试通过）**。S3 需要在 classpath 上加额外 jar（代码路径已实现，待真实 S3 环境验证）。
 
 | 模式 | classpath |
 |------|-----------|

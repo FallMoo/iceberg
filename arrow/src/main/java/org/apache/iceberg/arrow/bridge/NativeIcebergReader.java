@@ -63,7 +63,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
  *   "tableId": "db/table"
  * }
  *
- * // 直接路径模式 (MinIO / S3-compatible)
+ * // 直接路径模式 (MinIO / S3-compatible) — 待 S3 环境验证
  * {
  *   "catalogProps": {
  *     "warehouse": "s3a://my-bucket/warehouse",
@@ -74,6 +74,8 @@ import org.apache.iceberg.catalog.TableIdentifier;
  *   },
  *   "tableId": "db/table"
  * }
+ *
+ * // 测试状态: 本地文件系统已通过, S3/MinIO 路径已实现待验证
  * }</pre>
  */
 public class NativeIcebergReader {
