@@ -30,13 +30,11 @@ Apache Iceberg Java SDK 通过 Arrow 向量化读取 + Arrow C Data Interface + 
 │  │  JVM 内 (Java)                                                │
 │  │  ├─ NativeIcebergReader                                      │
 │  │  │   接收 JSON → 解析配置                                       │
-│  │  │   输出行数 + 将 ArrowArray*/ArrowSchema* 指针填入 long[]     │
-│  │  │                                                           │
-│  │  ├─ IcebergArrowBridge                                       │
-│  │  │   ├─ VectorizedTableScanIterable → 读取 Parquet             │
-│  │  │   ├─ ColumnarBatch → 遍历列                                │
-│  │  │   └─ Data.exportVector() → ArrowArray/ArrowSchema           │
-│  │  │       ↑ 写入堆外内存, 拿到原生指针                            │
+│  │  │   ├─ VectorizedTableScanIterable → 读 Parquet               │
+│  │  │   ├─ ColumnarBatch → VectorSchemaRoot                      │
+│  │  │   └─ Data.exportVectorSchemaRoot() → 整批 1 个              │
+│  │  │       ArrowArray (struct) + ArrowSchema                     │
+│  │  │   输出行数 + 将 long[2] 填入指针                              │
 │  │  │                                                           │
 │  │  │   复用的现有 Iceberg SDK 模块:                              │
 │  │  ├─ iceberg-core / iceberg-api / iceberg-parquet              │
@@ -92,249 +90,127 @@ g++ -shared -fPIC \
 
 ## Java 侧实现
 
-### IcebergArrowBridge.java
+### NativeIcebergReader.java (merged)
 
-核心桥梁类，组合 Iceberg 的 `VectorizedTableScanIterable` 和 Arrow Java 的 `Data.exportVector`。
+单一 JNI 入口类，合并了表加载 + 向量化读取 + Arrow C Data Interface 导出。读取的整批数据通过
+`Data.exportVectorSchemaRoot()` 导出为单个 `ArrowArray` (struct, children 为各列) + `ArrowSchema`。
 
 ```java
 package org.apache.iceberg.arrow.bridge;
 
-// ※ 以下 3 个来自外部依赖 org.apache.arrow:arrow-c-data (需要新增, 当前 Iceberg 未包含)
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
-
-// 以下 3 个来自外部依赖 org.apache.arrow:arrow-vector (Iceberg 已包含)
 import org.apache.arrow.memory.BufferAllocator;
-import org.apache.arrow.memory.RootAllocator;
-import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableScan;
+import org.apache.iceberg.arrow.ArrowAllocation;
+import org.apache.iceberg.arrow.vectorized.ColumnarBatch;
+import org.apache.iceberg.arrow.vectorized.VectorizedTableScanIterable;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.io.CloseableIterator;
+import org.apache.iceberg.types.Types;
 
-// 以下来自 Iceberg 自身模块 (全在本地仓库内)
-import org.apache.iceberg.CatalogUtil;                      // iceberg-core
-import org.apache.iceberg.Table;                            // iceberg-core
-import org.apache.iceberg.TableScan;                        // iceberg-core
-import org.apache.iceberg.catalog.Catalog;                  // iceberg-core
-import org.apache.iceberg.catalog.TableIdentifier;          // iceberg-core
-import org.apache.iceberg.arrow.vectorized.ColumnVector;    // iceberg-arrow
-import org.apache.iceberg.arrow.vectorized.ColumnarBatch;   // iceberg-arrow
-import org.apache.iceberg.arrow.vectorized.VectorizedTableScanIterable; // iceberg-arrow
-import org.apache.iceberg.io.CloseableIterator;             // iceberg-api
-import java.io.IOException;
-import java.util.Map;
+public class NativeIcebergReader implements AutoCloseable {
 
-public class IcebergArrowBridge implements AutoCloseable {
+  private final BufferAllocator allocator;
+  private final ObjectMapper objectMapper;
 
-    private final BufferAllocator allocator;
-    private VectorizedTableScanIterable iterable;
-    private CloseableIterator<ColumnarBatch> iterator;
-    private ColumnarBatch currentBatch;
+  private VectorizedTableScanIterable iterable;
+  private CloseableIterator<ColumnarBatch> iterator;
+  private ArrowArray exportedArray;    // 整批 1 个 ArrowArray (struct)
+  private ArrowSchema exportedSchema;  // 整批 1 个 ArrowSchema
 
-    private ArrowArray[] exportedArrays;
-    private ArrowSchema[] exportedSchemas;
+  public NativeIcebergReader() {
+    this.allocator = ArrowAllocation.rootAllocator();
+    this.objectMapper = new ObjectMapper();
+  }
 
-    public IcebergArrowBridge() {
-        this.allocator = new RootAllocator(Long.MAX_VALUE);
+  /** JNI: 打开 Iceberg 表. 0=成功, -1=失败. */
+  public int openTable(String configJson) {
+    try {
+      TableConfig config = objectMapper.readValue(configJson, TableConfig.class);
+      Table table = loadTable(config);
+      TableScan scan = table.newScan();
+      if (config.columns != null && config.columns.length > 0) {
+        scan = scan.project(projectColumns(table.schema(), config.columns));
+      }
+      this.iterable = new VectorizedTableScanIterable(scan);
+      this.iterator = iterable.iterator();
+      return 0;
+    } catch (Exception e) {
+      return -1;
     }
+  }
 
-    /**
-     * 打开 Iceberg 表进行读取。
-     *
-     * @param catalogType   "hadoop" / "hive" / "rest"
-     * @param catalogProps  catalog 配置属性
-     * @param tableIdentifier  格式 "namespace.table_name" 或 "namespace/table_name"
-     * @param projectColumns   需要读取的列名数组
-     * @param filterExpression 过滤表达式 (Iceberg SQL), 可为 null
-     */
-    public void openTable(
-            String catalogType,
-            Map<String, String> catalogProps,
-            String tableIdentifier,
-            String[] projectColumns,
-            String filterExpression) throws Exception {
-
-        Catalog catalog = CatalogUtil.buildIcebergCatalog(
-            catalogType, catalogProps, null);
-        Table table = catalog.loadTable(TableIdentifier.parse(tableIdentifier));
-
-        TableScan scan = table.newScan();
-        if (projectColumns != null && projectColumns.length > 0) {
-            scan = scan.select(projectColumns);
-        }
-        if (filterExpression != null && !filterExpression.isEmpty()) {
-            scan = scan.filter(ExpressionsParser.parse(filterExpression));
-        }
-
-        this.iterable = new VectorizedTableScanIterable(scan);
-        this.iterator = iterable.iterator();
+  /**
+   * JNI: 读取下一批数据.
+   * outPtrs[0] = ArrowArray*, outPtrs[1] = ArrowSchema*
+   * @return 行数 (≥0), 0=EOF, -1=错误
+   */
+  public int readNextBatch(long[] outPtrs) {
+    if (outPtrs == null || outPtrs.length < 2) return -1;
+    try {
+      if (iterator == null || !iterator.hasNext()) {
+        outPtrs[0] = 0; outPtrs[1] = 0;
+        return 0;
+      }
+      releaseExports();
+      currentBatch = iterator.next();
+      int numRows = currentBatch.numRows();
+      VectorSchemaRoot root = currentBatch.createVectorSchemaRootFromVectors();
+      exportedArray = ArrowArray.allocateNew(allocator);
+      exportedSchema = ArrowSchema.allocateNew(allocator);
+      Data.exportVectorSchemaRoot(allocator, root, null, exportedArray, exportedSchema);
+      outPtrs[0] = exportedArray.memoryAddress();
+      outPtrs[1] = exportedSchema.memoryAddress();
+      return numRows;
+    } catch (Exception e) {
+      return -1;
     }
+  }
 
-    /**
-     * 读取下一批数据并通过 Arrow C Data Interface 导出。
-     *
-     * @return true 如果有数据可读, false 表示结束
-     */
-    public boolean readNextBatch() {
-        // iterator → 已有 (iceberg-core 的 CloseableIterator)
-        if (iterator == null || !iterator.hasNext()) {
-            return false;
-        }
+  public void releaseBatch() { releaseExports(); }
 
-        // iterator.next() → 已有 (VectorizedTableScanIterable 返回)
-        currentBatch = iterator.next();             // ColumnarBatch → 已有 (iceberg-arrow)
-        int numCols = currentBatch.numCols();       // 已有 (iceberg-arrow)
+  @Override
+  public void close() {
+    releaseExports();
+    try { if (iterator != null) iterator.close(); } catch (IOException e) {}
+    try { if (iterable != null) iterable.close(); } catch (IOException e) {}
+  }
 
-        releaseExports(); // 已有 (本类私有方法, 调用 ArrowArray.close / ArrowSchema.close)
+  private void releaseExports() {
+    if (exportedArray != null) { exportedArray.close(); exportedArray = null; }
+    if (exportedSchema != null) { exportedSchema.close(); exportedSchema = null; }
+  }
 
-        // ArrowArray, ArrowSchema → ※ 需要引入 (arrow-c-data)
-        exportedArrays = new ArrowArray[numCols];
-        exportedSchemas = new ArrowSchema[numCols];
+  private Table loadTable(TableConfig config) throws Exception { /* ... */ }
+  private static Schema projectColumns(Schema tableSchema, String[] columns) { /* ... */ }
 
-        for (int i = 0; i < numCols; i++) {
-            ColumnVector col = currentBatch.column(i);   // 已有 (iceberg-arrow)
-            FieldVector vector = col.getFieldVector();   // 已有 (arrow-vector)
-
-            // 以下 4 行全部来自 arrow-c-data (※ 需要引入)
-            exportedArrays[i] = ArrowArray.allocateNew(allocator);
-            exportedSchemas[i] = ArrowSchema.allocateNew(allocator);
-            Data.exportVector(allocator, vector, null,
-                              exportedArrays[i], exportedSchemas[i]);
-        }
-
-        return true;
-    }
-
-    /** 当前批次中的列数 */
-    public int numColumns() {
-        // ArrowArray → ※ 需要引入 (arrow-c-data)
-        return exportedArrays != null ? exportedArrays.length : 0;
-    }
-
-    /** 当前批次中的行数 */
-    public int numRows() {
-        // ColumnarBatch.numRows() → 已有 (iceberg-arrow)
-        return currentBatch != null ? currentBatch.numRows() : 0;
-    }
-
-    /** 获取第 col 列的 ArrowArray 原生指针（C/C++ 侧转换为 ArrowArray*） */
-    public long getArrowArrayPointer(int col) {
-        // ArrowArray.memoryAddress() → ※ 需要引入 (arrow-c-data)
-        // 返回的是堆外内存地址, C 侧强转为 (ArrowArray*)
-        return exportedArrays[col].memoryAddress();
-    }
-
-    /** 获取第 col 列的 ArrowSchema 原生指针（C/C++ 侧转换为 ArrowSchema*） */
-    public long getArrowSchemaPointer(int col) {
-        // ArrowSchema.memoryAddress() → ※ 需要引入 (arrow-c-data)
-        return exportedSchemas[col].memoryAddress();
-    }
-
-    /** 释放当前批次的导出资源（C/C++ 侧完成处理后调用） */
-    public void releaseBatch() {
-        releaseExports();
-        currentBatch = null;  // ColumnarBatch → 已有
-    }
-
-    private void releaseExports() {
-        // ArrowArray, ArrowSchema → ※ 需要引入 (arrow-c-data)
-        if (exportedArrays != null) {
-            for (ArrowArray arr : exportedArrays) {
-                if (arr != null) arr.close();
-            }
-            exportedArrays = null;
-        }
-        if (exportedSchemas != null) {
-            for (ArrowSchema sch : exportedSchemas) {
-                if (sch != null) sch.close();
-            }
-            exportedSchemas = null;
-        }
-    }
-
-    @Override
-    public void close() throws IOException {
-        releaseBatch();
-        if (iterator != null) {
-            iterator.close();  // 已有 (iceberg-core)
-        }
-        allocator.close();     // 已有 (arrow-vector)
-    }
+  public static class TableConfig {
+    public String catalogType;
+    public Map<String, String> catalogProps;
+    public String tableId;
+    public String metadataPath;
+    public String[] columns;
+    public String filter;
+  }
 }
 ```
 
-### NativeIcebergReader.java
-
-JNI 入口类，C/C++ 通过 JNI 调用此类的方法。
-
-```java
-package org.apache.iceberg.arrow.bridge;
-
-public class NativeIcebergReader {
-
-    static {
-        System.loadLibrary("iceberg_native_bridge");
-    }
-
-    private IcebergArrowBridge bridge;
-
-    /**
-     * 打开 Iceberg 表。
-     * @param configJson JSON 配置字符串，包含 catalogType, catalogProps, tableId, columns, filter
-     * @return 0 成功, -1 失败
-     */
-    public int openTable(String configJson) {
-        try {
-            TableConfig config = TableConfig.fromJson(configJson);
-            bridge = new IcebergArrowBridge();
-            bridge.openTable(
-                config.catalogType,
-                config.catalogProps,
-                config.tableId,
-                config.columns,
-                config.filter
-            );
-            return 0;
-        } catch (Exception e) {
-            e.printStackTrace();
-            return -1;
-        }
-    }
-
-    /**
-     * 读取下一批数据。
-     * @param arrayPtrs  输出参数，将被填入 ArrowArray* 指针值
-     * @param schemaPtrs 输出参数，将被填入 ArrowSchema* 指针值
-     * @return 行数，0 表示无更多数据, -1 表示错误
-     */
-    public int readNextBatch(long[] arrayPtrs, long[] schemaPtrs) {
-        try {
-            if (!bridge.readNextBatch()) {
-                return 0;
-            }
-            int n = bridge.numColumns();
-            for (int i = 0; i < n; i++) {
-                arrayPtrs[i] = bridge.getArrowArrayPointer(i);
-                schemaPtrs[i] = bridge.getArrowSchemaPointer(i);
-            }
-            return bridge.numRows();
-        } catch (Exception e) {
-            e.printStackTrace();
-            return -1;
-        }
-    }
-
-    /** 释放当前批次 */
-    public void releaseBatch() {
-        if (bridge != null) bridge.releaseBatch();
-    }
-
-    /** 关闭读取器 */
-    public void close() {
-        if (bridge != null) {
-            try { bridge.close(); } catch (Exception e) { e.printStackTrace(); }
-        }
-    }
-}
-```
+注: `IcebergArrowBridge` 已合并入 `NativeIcebergReader`，不再作为独立类存在。
+外部调用只通过 `NativeIcebergReader` 的四个方法：`openTable` / `readNextBatch` / `releaseBatch` / `close`。
 
 ### TableConfig.java
 
@@ -411,7 +287,7 @@ public:
         if (reader_cls_ == nullptr) return -2;
 
         open_method_    = env_->GetMethodID(reader_cls_, "openTable", "(Ljava/lang/String;)I");
-        read_method_    = env_->GetMethodID(reader_cls_, "readNextBatch", "([J[J)I");
+        read_method_    = env_->GetMethodID(reader_cls_, "readNextBatch", "([J)I");
         release_method_ = env_->GetMethodID(reader_cls_, "releaseBatch", "()V");
         close_method_   = env_->GetMethodID(reader_cls_, "close", "()V");
 
@@ -443,59 +319,34 @@ public:
 
     /**
      * 读取下一批数据并返回 Arrow RecordBatch。
+     * 使用新版 batch-level 导出 (单 ArrowArray struct + ArrowSchema)。
      * @return RecordBatch 智能指针，nullptr 表示无更多数据
      */
     std::shared_ptr<arrow::RecordBatch> readNextBatch() {
-        int max_cols = 256;
+        jlongArray ptrs = env_->NewLongArray(2);
 
-        jlongArray array_ptrs  = env_->NewLongArray(max_cols);
-        jlongArray schema_ptrs = env_->NewLongArray(max_cols);
-
-        jint num_rows = env_->CallIntMethod(reader_obj_, read_method_,
-                                            array_ptrs, schema_ptrs);
+        jint num_rows = env_->CallIntMethod(reader_obj_, read_method_, ptrs);
         if (num_rows <= 0) {
-            env_->DeleteLocalRef(array_ptrs);
-            env_->DeleteLocalRef(schema_ptrs);
+            env_->DeleteLocalRef(ptrs);
             return nullptr;
         }
 
-        jlong* array_vals  = env_->GetLongArrayElements(array_ptrs, nullptr);
-        jlong* schema_vals = env_->GetLongArrayElements(schema_ptrs, nullptr);
+        jlong* vals = env_->GetLongArrayElements(ptrs, nullptr);
 
-        int actual_cols = 0;
-        for (int i = 0; i < max_cols; i++) {
-            if (array_vals[i] == 0) break;
-            actual_cols++;
-        }
+        auto* c_array  = reinterpret_cast<ArrowArray*>(vals[0]);
+        auto* c_schema = reinterpret_cast<ArrowSchema*>(vals[1]);
 
-        std::vector<std::shared_ptr<arrow::Array>> arrays;
-        std::vector<std::shared_ptr<arrow::Field>> fields;
+        env_->ReleaseLongArrayElements(ptrs, vals, JNI_ABORT);
+        env_->DeleteLocalRef(ptrs);
 
-        for (int i = 0; i < actual_cols; i++) {
-            auto* c_array  = reinterpret_cast<ArrowArray*>(array_vals[i]);
-            auto* c_schema = reinterpret_cast<ArrowSchema*>(schema_vals[i]);
-
-            auto type_result = arrow::ImportType(c_schema);
-            if (!type_result.ok()) continue;
-
-            auto arr_result = arrow::ImportArray(c_array, *type_result);
-            if (!arr_result.ok()) continue;
-
-            fields.push_back(arrow::field(
-                "col_" + std::to_string(i), *type_result));
-            arrays.push_back(*arr_result);
-        }
-
-        env_->ReleaseLongArrayElements(array_ptrs, array_vals, JNI_ABORT);
-        env_->ReleaseLongArrayElements(schema_ptrs, schema_vals, JNI_ABORT);
-        env_->DeleteLocalRef(array_ptrs);
-        env_->DeleteLocalRef(schema_ptrs);
+        // 用 ImportRecordBatch 一次还原整批
+        auto batch_result = arrow::ImportRecordBatch(c_array, c_schema);
+        if (!batch_result.ok()) return nullptr;
 
         // 释放 Java 侧的批次引用
         env_->CallVoidMethod(reader_obj_, release_method_);
 
-        auto schema = arrow::schema(fields);
-        return arrow::RecordBatch::Make(schema, num_rows, arrays);
+        return *batch_result;
     }
 
     /** 关闭读取器和 JVM */
@@ -714,9 +565,7 @@ libjvm.so          (JDK 自带)
 
 ```
 arrow/src/main/java/org/apache/iceberg/arrow/bridge/
-    IcebergArrowBridge.java     # 核心桥梁类
-    NativeIcebergReader.java    # JNI 入口类
-    TableConfig.java            # 配置解析辅助类
+    NativeIcebergReader.java    # 单一 JNI 入口 (表加载 + 向量化读取 + Arrow C Data Interface 导出)
 ```
 
 ## 最小化验证方案

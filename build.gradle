@@ -971,6 +971,8 @@ project(':iceberg-arrow') {
     api project(':iceberg-api')
     implementation project(':iceberg-core')
     implementation project(':iceberg-parquet')
+    implementation project(':iceberg-data')
+    implementation project(':iceberg-orc')
 
     implementation(libs.arrow.c.data)
     // hadoop dependencies needed by NativeIcebergReader & Parquet reader
@@ -999,6 +1001,8 @@ project(':iceberg-arrow') {
     }
 
     testImplementation project(path: ':iceberg-core', configuration: 'testArtifacts')
+    testImplementation project(':iceberg-data')
+    testImplementation project(':iceberg-orc')
     // To run ArrowReaderTest test cases, :netty-common is needed.
     // We import :netty-common through :arrow-memory-netty
     // so that the same version as used by the :arrow-memory-netty module is picked.

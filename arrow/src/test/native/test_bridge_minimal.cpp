@@ -110,11 +110,10 @@ int main(int argc, char** argv) {
   printf("\n--- Step 4: 读取数据 ---\n");
   jmethodID read_m = env->GetMethodID(reader_cls, "readNextBatch", "([J[J)I");
 
-  const int max_cols = 16;
-  jlongArray array_ptrs  = env->NewLongArray(max_cols);
-  jlongArray schema_ptrs = env->NewLongArray(max_cols);
+  jlongArray array_ptr  = env->NewLongArray(1);
+  jlongArray schema_ptr = env->NewLongArray(1);
 
-  jint num_rows = env->CallIntMethod(reader, read_m, array_ptrs, schema_ptrs);
+  jint num_rows = env->CallIntMethod(reader, read_m, array_ptr, schema_ptr);
   if (num_rows <= 0) {
     fprintf(stderr, "FAIL: readNextBatch returned %d\n", num_rows);
     if (env->ExceptionCheck()) env->ExceptionDescribe();
@@ -122,79 +121,33 @@ int main(int argc, char** argv) {
   }
   printf("PASS: readNextBatch -> %d rows\n", num_rows);
 
-  // ---- Step 5: Arrow C++ import ----
+  // ---- Step 5: Arrow C++ import (整批一次 ImportRecordBatch) ----
   printf("\n--- Step 5: Arrow C Data Interface → Arrow C++ import ---\n");
 
-  jlong* array_vals  = env->GetLongArrayElements(array_ptrs, nullptr);
-  jlong* schema_vals = env->GetLongArrayElements(schema_ptrs, nullptr);
+  jlong* arr_val  = env->GetLongArrayElements(array_ptr, nullptr);
+  jlong* sch_val  = env->GetLongArrayElements(schema_ptr, nullptr);
+  auto* c_array   = reinterpret_cast<ArrowArray*>(arr_val[0]);
+  auto* c_schema  = reinterpret_cast<ArrowSchema*>(sch_val[0]);
 
-  int actual_cols = 0;
-  for (int i = 0; i < max_cols; i++) {
-    if (array_vals[i] == 0) break;
-    actual_cols++;
+  printf("   ArrowArray*:  0x%016lx\n", (unsigned long)c_array);
+  printf("   ArrowSchema*: 0x%016lx\n", (unsigned long)c_schema);
+  printf("   n_children: %ld\n", c_array->n_children);
+
+  auto batch_result = arrow::ImportRecordBatch(c_array, c_schema);
+  if (!batch_result.ok()) {
+    fprintf(stderr, "FAIL: ImportRecordBatch: %s\n",
+            batch_result.status().ToString().c_str());
+    return 1;
   }
-  printf("   列数: %d\n", actual_cols);
+  auto batch = *batch_result;
+  printf("   -> ImportRecordBatch 通过 ✓\n");
 
-  std::vector<std::shared_ptr<arrow::Array>> arrays;
-  std::vector<std::shared_ptr<arrow::Field>> fields;
+  env_->ReleaseLongArrayElements(array_ptr, arr_val, JNI_ABORT);
+  env_->ReleaseLongArrayElements(schema_ptr, sch_val, JNI_ABORT);
 
-  for (int i = 0; i < actual_cols; i++) {
-    auto* c_array  = reinterpret_cast<ArrowArray*>(array_vals[i]);
-    auto* c_schema = reinterpret_cast<ArrowSchema*>(schema_vals[i]);
-
-    printf("\n   --- 列 [%d] ---\n", i);
-    printf("   ArrowArray*:  0x%016lx\n", (unsigned long)c_array);
-    printf("   ArrowSchema*: 0x%016lx\n", (unsigned long)c_schema);
-
-    // C Data Interface → Arrow C++ type
-    auto type_result = arrow::ImportType(c_schema);
-    if (!type_result.ok()) {
-      fprintf(stderr, "FAIL: ImportType: %s\n",
-              type_result.status().ToString().c_str());
-      return 1;
-    }
-    auto type = *type_result;
-    printf("   Type: %s\n", type->ToString().c_str());
-
-    // C Data Interface → Arrow C++ array
-    auto arr_result = arrow::ImportArray(c_array, type);
-    if (!arr_result.ok()) {
-      fprintf(stderr, "FAIL: ImportArray: %s\n",
-              arr_result.status().ToString().c_str());
-      return 1;
-    }
-    auto arr = *arr_result;
-    printf("   Length: %ld, NullCount: %ld\n", arr->length(), arr->null_count());
-
-    // 打印前 3 行数据
-    std::string field_name = (c_schema->name) ? c_schema->name : "?";
-    printf("   Values: ");
-    if (auto* int_arr = dynamic_cast<arrow::Int32Array*>(arr.get())) {
-      for (int64_t r = 0; r < arr->length() && r < 10; r++) {
-        if (r > 0) printf(", ");
-        if (int_arr->IsNull(r)) printf("NULL");
-        else printf("%d", int_arr->Value(r));
-      }
-    } else if (auto* str_arr = dynamic_cast<arrow::StringArray*>(arr.get())) {
-      for (int64_t r = 0; r < arr->length() && r < 10; r++) {
-        if (r > 0) printf(", ");
-        if (str_arr->IsNull(r)) printf("NULL");
-        else printf("%s", str_arr->GetString(r).c_str());
-      }
-    } else {
-      printf("(type: %s)", type->ToString().c_str());
-    }
-    printf("\n");
-
-    fields.push_back(arrow::field(field_name, type));
-    arrays.push_back(arr);
-    printf("   -> Arrow C++ import 通过 ✓\n");
-  }
-
-  // ---- Step 6: 组装 RecordBatch 并验证 ----
-  printf("\n--- Step 6: 组装 Arrow RecordBatch ---\n");
-  auto schema = arrow::schema(fields);
-  auto batch = arrow::RecordBatch::Make(schema, num_rows, arrays);
+  // ---- Step 6: 验证 RecordBatch ----
+  printf("\n--- Step 6: 验证 RecordBatch ---\n");
+  printf("   列数: %d, 行数: %ld\n", batch->num_columns(), (long)batch->num_rows());
   printf("   RecordBatch: %ld rows × %d columns\n",
          (long)batch->num_rows(), batch->num_columns());
 

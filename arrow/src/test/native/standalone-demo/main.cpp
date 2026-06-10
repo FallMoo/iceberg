@@ -111,10 +111,10 @@ int main(int argc, char** argv) {
   int total_rows = 0;
 
   while (true) {
-    jlongArray array_ptrs  = env->NewLongArray(16);
-    jlongArray schema_ptrs = env->NewLongArray(16);
+    jlongArray array_ptr  = env->NewLongArray(1);
+    jlongArray schema_ptr = env->NewLongArray(1);
 
-    int num_rows = env->CallIntMethod(reader, read_m, array_ptrs, schema_ptrs);
+    int num_rows = env->CallIntMethod(reader, read_m, array_ptr, schema_ptr);
     if (env->ExceptionCheck()) {
       fprintf(stderr, "[demo] readNextBatch 抛出 Java 异常:\n");
       env->ExceptionDescribe();
@@ -123,36 +123,19 @@ int main(int argc, char** argv) {
     }
     if (num_rows <= 0) break;
 
-    jlong* array_vals  = env->GetLongArrayElements(array_ptrs, nullptr);
-    jlong* schema_vals = env->GetLongArrayElements(schema_ptrs, nullptr);
+    jlong* arr_val = env->GetLongArrayElements(array_ptr, nullptr);
+    jlong* sch_val = env->GetLongArrayElements(schema_ptr, nullptr);
 
-    // 统计列数
-    int num_cols = 0;
-    while (num_cols < 16 && array_vals[num_cols] != 0) num_cols++;
-    printf("[demo] 批次: %d 行, %d 列\n", num_rows, num_cols);
+    auto* c_arr = reinterpret_cast<ArrowArray*>(arr_val[0]);
+    auto* c_sch = reinterpret_cast<ArrowSchema*>(sch_val[0]);
 
-    // 对每列做 Arrow C Data Interface import
-    std::vector<std::shared_ptr<arrow::Array>> arrays;
-    std::vector<std::shared_ptr<arrow::Field>> fields;
+    env->ReleaseLongArrayElements(array_ptr, arr_val, JNI_ABORT);
+    env->ReleaseLongArrayElements(schema_ptr, sch_val, JNI_ABORT);
+    env->DeleteLocalRef(array_ptr);
+    env->DeleteLocalRef(schema_ptr);
 
-    for (int i = 0; i < num_cols; i++) {
-      auto* c_arr  = reinterpret_cast<ArrowArray*>(array_vals[i]);
-      auto* c_sch  = reinterpret_cast<ArrowSchema*>(schema_vals[i]);
-
-      auto type = arrow::ImportType(c_sch).ValueOrDie();
-      auto arr  = arrow::ImportArray(c_arr, type).ValueOrDie();
-
-      fields.push_back(arrow::field(c_sch->name ? c_sch->name : "?", type));
-      arrays.push_back(arr);
-    }
-
-    env->ReleaseLongArrayElements(array_ptrs, array_vals, JNI_ABORT);
-    env->ReleaseLongArrayElements(schema_ptrs, schema_vals, JNI_ABORT);
-    env->DeleteLocalRef(array_ptrs);
-    env->DeleteLocalRef(schema_ptrs);
-
-    // 组装 RecordBatch
-    auto batch = arrow::RecordBatch::Make(arrow::schema(fields), num_rows, arrays);
+    // 整批一次 ImportRecordBatch
+    auto batch = arrow::ImportRecordBatch(c_arr, c_sch).ValueOrDie();
 
     // 打印数据
     auto col0 = batch->column(0);
